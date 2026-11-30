@@ -1,0 +1,422 @@
+rules_version = '2';
+
+// ============================================================================
+// Scout El Wahda — Firestore Security Rules
+// ⚠️ لم يتم اختباره على بيئة Firebase حقيقية — اختبره في Rules Playground
+// قبل النشر (خصوصاً السيناريوهات المذكورة أسفله).
+//
+// جديد في هذه النسخة: صلاحيات دقيقة (permissions) للقادة على الإعلانات
+// والمعرض، تطابق نظام الـcheckboxes المضاف في لوحة الأدمن — بدل الاعتماد
+// على isAdmin() فقط لكل شيء.
+// ============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function myUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function hasUserDoc() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function isAdmin() {
+      return hasUserDoc() && myUserDoc().role == 'admin';
+    }
+
+    // فتح تسجيل القادة/مسؤولي الإعلام يُتحكم به من settings/registration (الأدمن فقط يكتبه).
+    // الحماية هنا في الخادم، وليس في الواجهة فقط. إن غابت الوثيقة يُعتبر التسجيل مغلقاً.
+    function leaderSignupOpen() {
+      return exists(/databases/$(database)/documents/settings/registration)
+        && get(/databases/$(database)/documents/settings/registration).data.get('allowMediaOfficerSignup', false) == true;
+    }
+
+    function isActiveUser() {
+      return hasUserDoc() && myUserDoc().accountStatus == 'active';
+    }
+
+    // صلاحية إضافية صريحة على حساب نشط فقط (لا تُحتسب لحساب معلّق/مقفل)
+    function hasPermission(p) {
+      return isActiveUser()
+        && ('permissions' in myUserDoc())
+        && (p in myUserDoc().permissions)
+        && myUserDoc().permissions[p] == true;
+    }
+
+    // قائد/مسؤول إعلام بحساب نشط (قراءة بيانات اتصال الوحدات فقط)
+    function isActiveLeader() {
+      return isActiveUser() && (myUserDoc().role in ['leader', 'media_manager']);
+    }
+
+    // المنشور موجود ومنشور (شرط لأي تفاعل: إعجاب/تعليق)
+    function postPublished(aid) {
+      return exists(/databases/$(database)/documents/announcements/$(aid))
+        && get(/databases/$(database)/documents/announcements/$(aid)).data.published == true;
+    }
+
+    // قائد وحدة بحساب نشط ووحدته هي unitId (صلاحيات محصورة بوحدته فقط)
+    function isUnitLeader(unitId) {
+      return isActiveUser() && myUserDoc().role == 'leader'
+        && unitId is string && myUserDoc().get('unitId', '') == unitId;
+    }
+
+    // مستخدم إداري/إعلامي نشط (لتسجيل سجل النشاطات فقط)
+    function isStaff() {
+      return isAdmin() || (isActiveUser() && (myUserDoc().role in ['media_manager', 'leader']));
+    }
+
+    // فصيلة الدم: اختيارية، من قائمة ثابتة فقط
+    function validBlood(d) {
+      return d.get('bloodType', '') in ['', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+    }
+
+    function isOwner(userId) {
+      return signedIn() && request.auth.uid == userId;
+    }
+
+    // رابط الصورة الشخصية: اختياري، نص https قصير فقط (يمنع حقن قيم غريبة في الواجهة)
+    function validPhoto(d) {
+      return !('photoURL' in d)
+        || (d.photoURL is string && d.photoURL.size() < 500 && d.photoURL.matches('https://.*'));
+    }
+
+    // وحدة موجودة ونشطة، والاسم المخزّن يطابق اسمها (يمنع تزوير الوحدة)
+    function validUnit(d) {
+      return !('unitId' in d)
+        || (d.unitId is string
+            && exists(/databases/$(database)/documents/units/$(d.unitId))
+            && get(/databases/$(database)/documents/units/$(d.unitId)).data.status == 'active'
+            && d.get('unit', '') == get(/databases/$(database)/documents/units/$(d.unitId)).data.name);
+    }
+
+    match /users/{userId} {
+
+      // المستخدم يقدر يشوف حسابه فقط، والأدمن يشوف الكل
+      allow read: if isOwner(userId) || isAdmin();
+
+      // إنشاء حساب ذاتي: فقط لنفس uid الموقّع دخوله، وفقط بدور آمن
+      // (scout/parent/leader) — أبداً admin/media_manager/group_leader من هنا.
+      // القائد يُنشئ نفسه بحالة "قيد المراجعة" إجبارياً وليس نشطاً مباشرة،
+      // ولا يستطيع إرسال permissions من نفسه إطلاقاً.
+      allow create: if isOwner(userId)
+        && request.resource.data.role in ['scout', 'parent', 'leader']
+        && (
+             (request.resource.data.role in ['scout', 'parent']
+               && request.resource.data.accountStatus == 'active')
+             ||
+             (request.resource.data.role == 'leader'
+               && request.resource.data.accountStatus == 'pending_verification'
+               && leaderSignupOpen())
+           )
+        && !('permissions' in request.resource.data)
+        && validUnit(request.resource.data)
+        && validBlood(request.resource.data)
+        && validPhoto(request.resource.data);
+
+      // الأدمن يقدر ينشئ أي حساب بأي دور وبأي صلاحيات (يشمل admin/media_manager)
+      allow create: if isAdmin();
+
+      // الأدمن فقط يستطيع تغيير role/permissions/accountStatus.
+      // المستخدم العادي يعدّل بياناته الشخصية فقط، ولا يمكنه أبداً لمس هذه
+      // الحقول الثلاثة على مستنده الخاص — لا رفع صلاحيات ولا تغيير حالة حسابه.
+      allow update: if isAdmin()
+        || (
+          isOwner(userId)
+          && validPhoto(request.resource.data)
+          && validBlood(request.resource.data)
+          && request.resource.data.get('unitId', '') == resource.data.get('unitId', '')
+          && request.resource.data.get('unit', '') == resource.data.get('unit', '')
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.accountStatus == resource.data.accountStatus
+          && request.resource.data.get('email', '') == resource.data.get('email', '')
+          && request.resource.data.get('uid', userId) == resource.data.get('uid', userId)
+          && request.resource.data.get('fullName', '').size() <= 80
+          && request.resource.data.get('nickname', '').size() <= 60
+          && request.resource.data.get('birthPlace', '').size() <= 80
+          && request.resource.data.get('birthDate', '').size() <= 10
+          && request.resource.data.get('language', 'ar') in ['ar', 'fr', 'en', 'mzb']
+          && (!('permissions' in request.resource.data) == !('permissions' in resource.data))
+          && (!('permissions' in request.resource.data)
+              || request.resource.data.permissions == resource.data.permissions)
+        );
+
+      // حذف: الأدمن فقط. المستخدم لا يستطيع حذف حسابه أو أي حساب آخر بنفسه.
+      // ⚠️ هذا يحذف مستند Firestore فقط، وليس حساب Firebase Authentication —
+      // ذلك يحتاج Admin SDK/Cloud Functions (غير متاح ضمن Client SDK وحده).
+      allow delete: if isAdmin();
+
+      // إشعارات شخصية (نتيجة طلب، إعجاب رسمي...): يكتبها قائد الفوج فقط، ويقرأها صاحبها فقط
+      match /inbox/{itemId} {
+        allow read: if isOwner(userId);
+        allow create: if isAdmin()
+          && request.resource.data.keys().hasOnly(['type', 'title', 'body', 'issuer', 'issuerName', 'link', 'createdAt'])
+          && request.resource.data.title is string && request.resource.data.title.size() <= 120
+          && request.resource.data.body is string && request.resource.data.body.size() <= 600
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) || isAdmin();
+      }
+
+      // حالة قراءة الإشعارات: خاصة بكل مستخدم (قراءتك لإشعار لا تغيّر حالته عند غيرك)
+      match /notificationStates/{notificationId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId) && isActiveUser()
+          && request.resource.data.keys().hasOnly(['status', 'updatedAt'])
+          && request.resource.data.status in ['read', 'later']
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if isOwner(userId);
+      }
+
+      // المنشورات المحفوظة: خاصة بصاحبها فقط
+      match /saved/{postId} {
+        allow read, delete: if isOwner(userId);
+        allow create: if isOwner(userId) && isActiveUser()
+          && request.resource.data.keys().hasOnly(['postId', 'savedAt'])
+          && request.resource.data.postId == postId
+          && request.resource.data.savedAt == request.time;
+        allow update: if false;
+      }
+    }
+
+    match /leaders/{leaderId} {
+      // ⚠️ تغيير أمني: كانت القراءة عامة وتكشف البريد والصلاحيات. لا توجد صفحة عامة
+      // تقرأ هذه المجموعة، لذا أصبحت للأدمن وصاحب الحساب فقط.
+      allow read: if isAdmin() || isOwner(leaderId);
+      allow create: if isAdmin()
+        || (isOwner(leaderId) && request.resource.data.role == 'leader'
+            && request.resource.data.accountStatus == 'pending_verification'
+            && leaderSignupOpen());
+      allow update, delete: if isAdmin();
+    }
+
+    match /announcements/{announcementId} {
+      // الأخبار/الإعلانات المنشورة (published == true) عامة للجميع بقرار الإدارة.
+      // المسودات والمنشورات غير المعتمدة للأدمن ومن يملك announcements.view فقط.
+      // ملاحظة صادقة: توقيت البداية/الانتهاء يُطبَّق في الواجهة؛ من يستعلم مباشرة
+      // يستطيع قراءة منشور مجدول لم يحن موعده (لا بيانات خاصة يجب وضعها في الإعلانات).
+      // مهم: يجب أن يتضمن أي استعلام عام الشرط where('published','==',true).
+      allow read: if resource.data.published == true
+        || (signedIn() && (isAdmin() || hasPermission('announcements.view')));
+      allow create: if isAdmin() || hasPermission('announcements.create');
+      allow update: if isAdmin() || hasPermission('announcements.edit');
+      allow delete: if isAdmin() || hasPermission('announcements.delete');
+
+      // ---- التفاعلات: وثيقة واحدة لكل مستخدم (معرّفها = uid) ⇒ لا إعجابات مكررة، ولا عدّاد مخزَّن يمكن التلاعب به.
+      // الأعداد تُحسب من عدد الوثائق نفسها. التفاعل يُسجَّل فقط لحساب نشط ولمنشور منشور.
+      match /reactions/{uid} {
+        allow read: if postPublished(announcementId) || isAdmin();
+        allow create, update: if isOwner(uid) && isActiveUser() && postPublished(announcementId)
+          && request.resource.data.keys().hasOnly(['uid', 'type', 'createdAt'])
+          && request.resource.data.uid == uid
+          && request.resource.data.type in ['like', 'heart', 'clap', 'wow', 'support', 'salute']
+          && request.resource.data.createdAt == request.time;
+        allow delete: if isOwner(uid) || isAdmin();
+      }
+
+      // ---- الحفظ: وثيقة لكل مستخدم (uid + وقت) لحساب عدد الحفظ؛ لا بيانات شخصية فيها.
+      match /saves/{uid} {
+        allow read: if signedIn();
+        allow create: if isOwner(uid) && isActiveUser() && postPublished(announcementId)
+          && request.resource.data.keys().hasOnly(['uid', 'savedAt'])
+          && request.resource.data.uid == uid
+          && request.resource.data.savedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(uid) || isAdmin();
+      }
+
+      // ---- التعليقات: المؤلف يكتب باسمه فقط؛ الأدمن يشرف (إخفاء/حذف).
+      match /comments/{commentId} {
+        allow read: if signedIn() && (isAdmin()
+          || (resource.data.hidden == false && postPublished(announcementId))
+          || (resource.data.uid == request.auth.uid));
+        allow create: if isActiveUser() && postPublished(announcementId)
+          && request.resource.data.keys().hasOnly(['uid', 'authorName', 'text', 'createdAt', 'hidden', 'parentId'])
+          && (!('parentId' in request.resource.data)
+              || (request.resource.data.parentId is string
+                  && exists(/databases/$(database)/documents/announcements/$(announcementId)/comments/$(request.resource.data.parentId))
+                  && !('parentId' in get(/databases/$(database)/documents/announcements/$(announcementId)/comments/$(request.resource.data.parentId)).data)))
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.authorName is string && request.resource.data.authorName.size() <= 80
+          && request.resource.data.text is string
+          && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 500
+          && request.resource.data.hidden == false
+          && request.resource.data.createdAt == request.time;
+        allow update: if isAdmin()
+          || (isActiveUser() && resource.data.uid == request.auth.uid
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAt'])
+              && request.resource.data.text is string
+              && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 500);
+        allow delete: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+
+        // إعجاب عادي بتعليق: وثيقة لكل مستخدم (معرّفها uid) ⇒ لا تكرار
+        match /likes/{uid} {
+          allow read: if signedIn();
+          allow create: if isOwner(uid) && isActiveUser() && postPublished(announcementId)
+            && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+            && request.resource.data.uid == uid
+            && request.resource.data.createdAt == request.time;
+          allow update: if false;
+          allow delete: if isOwner(uid) || isAdmin();
+        }
+
+        // الإعجاب الرسمي: لقائد الفوج (الأدمن) فقط؛ لا يستطيع أي مستخدم عادي كتابته
+        match /officialLike/{docId} {
+          allow read: if postPublished(announcementId) || isAdmin();
+          allow create: if isAdmin() && docId == 'leader'
+            && request.resource.data.keys().hasOnly(['uid', 'name', 'roleLabel', 'photoURL', 'createdAt'])
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.name is string && request.resource.data.name.size() <= 80
+            && request.resource.data.roleLabel == 'قائد الفوج'
+            && request.resource.data.createdAt == request.time;
+          allow update: if false;
+          allow delete: if isAdmin();
+        }
+      }
+    }
+
+    // ---- إشعارات الإدارة (تظهر للزوار والمستخدمين). المنشورة فقط عامة؛ الكتابة للأدمن فقط.
+    // ملاحظة صادقة: توقيت البداية/الانتهاء يُطبَّق في الواجهة (كالإعلانات).
+    match /siteNotifications/{notificationId} {
+      allow read: if resource.data.published == true || isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---- طلبات تغيير الوحدة: المستخدم لا يغيّر وحدته مباشرة؛ يرسل طلباً يراجعه الأدمن.
+    match /unitChangeRequests/{requestId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isActiveUser() && requestId == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid', 'requestedUnitId', 'requestedUnitName', 'status', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.requestedUnitId is string
+        && exists(/databases/$(database)/documents/units/$(request.resource.data.requestedUnitId))
+        && get(/databases/$(database)/documents/units/$(request.resource.data.requestedUnitId)).data.status == 'active'
+        && request.resource.data.requestedUnitName == get(/databases/$(database)/documents/units/$(request.resource.data.requestedUnitId)).data.name;
+      allow update, delete: if isAdmin();
+    }
+
+    // إعدادات عامة مقصودة فقط (الشريط العاجل + حالة فتح التسجيل)
+    match /settings/announcements {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+    match /settings/registration {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+    // إعدادات Google Drive: رابط Web App ومعرفات المجلدات فقط، للمسجلين فقط.
+    // ⚠️ يُمنع تخزين أي رمز سري هنا — الوثيقة قابلة للقراءة من متصفح أي عضو.
+    match /settings/googleDrive {
+      allow read: if signedIn();
+      allow create, update: if isAdmin()
+        && !('secretToken' in request.resource.data);
+      allow delete: if isAdmin();
+    }
+    // أي إعدادات أخرى: للأدمن فقط
+    match /settings/{settingId} {
+      allow read, create, update, delete: if isAdmin();
+    }
+
+    match /gallery/{imageId} {
+      // المعرض محجوب عن الزوار غير المسجلين حسب التصميم الحالي
+      allow read: if signedIn();
+      allow create: if isAdmin() || hasPermission('gallery.upload');
+      allow update, delete: if isAdmin() || hasPermission('gallery.manage');
+    }
+
+    // الوحدات الكشفية: النشطة فقط عامة. معلومات الاتصال الخاصة في unitPrivate (أدمن + قادة نشطون للقراءة فقط).
+    // ⚠️ أي استعلام عام يجب أن يتضمن where('status','==','active').
+    match /units/{unitId} {
+      allow read: if resource.data.status == 'active' || isAdmin() || isUnitLeader(unitId);
+      allow create, delete: if isAdmin();
+      // قائد الوحدة يعدّل وحدته فقط، وبحقول المحتوى فقط (لا اسم ولا حالة ولا ترتيب)
+      allow update: if isAdmin()
+        || (isUnitLeader(unitId)
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['description', 'imageUrl', 'driveFileId', 'imageName', 'pub', 'publishNames', 'publishContacts', 'manualScoutCount', 'updatedAt']));
+    }
+    match /unitPrivate/{unitId} {
+      allow read: if isAdmin() || isActiveLeader();
+      allow write: if isAdmin() || isUnitLeader(unitId);
+    }
+
+    // نشاطات الوحدات والتجمعات: المنشورة فقط عامة. مسودات/مؤرشفة للأدمن.
+    match /activities/{activityId} {
+      allow read: if resource.data.status == 'published' || isAdmin() || isUnitLeader(resource.data.get('unitId', ''));
+      allow create: if isAdmin() || isUnitLeader(request.resource.data.get('unitId', ''));
+      // قائد الوحدة: نشاطات وحدته فقط، ولا ينقل نشاطًا لوحدة أخرى
+      allow update: if isAdmin() || (isUnitLeader(resource.data.get('unitId', '')) && request.resource.data.get('unitId', '') == resource.data.get('unitId', ''));
+      allow delete: if isAdmin() || isUnitLeader(resource.data.get('unitId', ''));
+    }
+
+    // ---- سجل النشاطات الإدارية: إضافة فقط؛ لا تعديل ولا حذف لأي أحد (الأدمن يقرأ فقط) ----
+    match /adminLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isStaff()
+        && request.resource.data.keys().hasOnly(['actorUid', 'actorName', 'actorRole', 'action', 'targetType', 'targetId', 'targetLabel', 'result', 'createdAt'])
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.action is string && request.resource.data.action.size() <= 60
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // ---- مركز الدعم الفني: المستخدم يرى بلاغاته فقط؛ الأدمن يراجع ويردّ ----
+    match /supportTickets/{ticketId} {
+      allow read: if isAdmin() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isActiveUser()
+        && request.resource.data.keys().hasOnly(['uid', 'userName', 'type', 'title', 'description', 'imageUrl', 'driveFileId', 'status', 'createdAt', 'updatedAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.status == 'new'
+        && request.resource.data.type in ['account', 'upload', 'content', 'bug', 'other']
+        && request.resource.data.title is string && request.resource.data.title.size() >= 3 && request.resource.data.title.size() <= 120
+        && request.resource.data.description is string && request.resource.data.description.size() >= 5 && request.resource.data.description.size() <= 2000
+        && request.resource.data.createdAt == request.time;
+      allow update: if isAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'adminReply', 'repliedAt', 'repliedBy', 'updatedAt'])
+        && request.resource.data.status in ['new', 'in_progress', 'resolved'];
+      allow delete: if isAdmin();
+    }
+
+    // ---- النسخ الاحتياطي: بيانات وصفية تكتبها Cloud Functions فقط؛ الأدمن يقرأ ----
+    match /backups/{backupId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // سجل تدقيق لمحاولات الدخول الفاشلة — كتابة فقط (Write-only)، حتى من زائر
+    // غير مسجّل دخول. مقيّد بشدة بشكل الحقول لمنع إساءة الاستخدام؛ لا يمكن
+    // لأحد قراءته إلا الأدمن، ولا يمكن لأي أحد التعديل أو الحذف.
+    match /securityEvents/{eventId} {
+      allow read: if isAdmin();
+      allow create: if request.resource.data.keys().hasOnly(['type', 'email', 'timestamp'])
+        && request.resource.data.type in ['failed_login', 'successful_login', 'password_reset_requested']
+        && request.resource.data.email is string
+        && request.resource.data.email.size() <= 254
+        && request.resource.data.timestamp == request.time;
+      allow update, delete: if false;
+    }
+
+    // طلبات استعادة الوصول ("نسيت الرمز؟") — الكتابة مسموحة حتى لغير المسجلين
+    // (لأن من يملأ الطلب غالباً لا يستطيع تسجيل الدخول أصلاً)، مقيّدة بصرامة
+    // بشكل الحقول. القراءة والتعديل للأدمن فقط.
+    match /securityRequests/{requestId} {
+      allow read, update: if isAdmin();
+      allow create: if request.resource.data.keys().hasOnly(['email', 'message', 'status', 'createdAt'])
+        && request.resource.data.status == 'new'
+        && request.resource.data.email is string
+        && request.resource.data.email.size() <= 254
+        && request.resource.data.message is string
+        && request.resource.data.message.size() <= 1000;
+      allow delete: if false;
+    }
+
+    // أي Collection أخرى غير مصرح بها تبقى مغلقة
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
